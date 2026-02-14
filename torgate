@@ -1,0 +1,1084 @@
+#!/bin/bash
+
+# TorGate - Anonymous Traffic Gateway
+# Force route all system traffic through Tor network
+# Debian-based systems only (Ubuntu, Kali, etc.)
+
+VERSION="1.0.0"
+TORGATE_DIR="/etc/torgate"
+BACKUP_DIR="$TORGATE_DIR/backup"
+CONFIG_FILE="$TORGATE_DIR/torgate.conf"
+TORRC_FILE="/etc/tor/torrc"
+TORRC_BACKUP="$BACKUP_DIR/torrc.backup"
+RESOLV_BACKUP="$BACKUP_DIR/resolv.conf.backup"
+IPTABLES_BACKUP="$BACKUP_DIR/iptables.rules.backup"
+IP6TABLES_BACKUP="$BACKUP_DIR/ip6tables.rules.backup"
+MAC_BACKUP="$BACKUP_DIR/mac_addresses.backup"
+STATUS_FILE="$TORGATE_DIR/torgate.status"
+TOR_LOG="$TORGATE_DIR/tor.log"
+
+TOR_UID=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || echo "")
+TOR_USER=$(id -nu debian-tor 2>/dev/null || id -nu tor 2>/dev/null || echo "debian-tor")
+TOR_DNS_PORT="5353"
+TOR_TRANS_PORT="9040"
+TOR_SOCKS_PORT="9050"
+
+NON_TOR="127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+
+VERBOSE=false
+LOG_TAIL_PID=""
+
+# ============================================
+# Banner Function
+# ============================================
+show_banner() {
+    cat << 'EOF'
+
+╔═══════════════════════════════════════════════╗
+║                    TorGate                    ║
+║           Anonymous Traffic Gateway           ║
+╚═══════════════════════════════════════════════╝
+
+EOF
+}
+
+# ============================================
+# Colors
+# ============================================
+WHITE='\033[1;37m'
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+ORANGE='\033[0;33m'
+NC='\033[0m'
+
+# ============================================
+# Utility Functions
+# ============================================
+log_info() {
+    printf '\r\033[K'
+    echo -e "${WHITE}[*] $1${NC}"
+}
+
+log_success() {
+    printf '\r\033[K'
+    echo -e "${GREEN}[+] $1${NC}"
+}
+
+log_error() {
+    printf '\r\033[K'
+    echo -e "${RED}[-] $1${NC}"
+}
+
+log_warning() {
+    printf '\r\033[K'
+    echo -e "${ORANGE}[!] $1${NC}"
+}
+
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        log_error "This script must be run as root"
+        echo "    Usage: sudo torgate <command>"
+        exit 1
+    fi
+}
+
+check_debian() {
+    if ! command -v apt &> /dev/null; then
+        log_error "This tool only supports Debian-based systems"
+        exit 1
+    fi
+}
+
+is_running() {
+    if [[ -f "$STATUS_FILE" ]] && grep -q "running" "$STATUS_FILE" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+# ============================================
+# Dependency Management
+# ============================================
+check_dependencies() {
+    local missing=()
+    
+    if ! command -v tor &> /dev/null; then
+        missing+=("tor")
+    fi
+    
+    if ! command -v obfs4proxy &> /dev/null; then
+        missing+=("obfs4proxy")
+    fi
+    
+    if ! command -v snowflake-client &> /dev/null; then
+        missing+=("snowflake-client")
+    fi
+    
+    if ! command -v curl &> /dev/null; then
+        missing+=("curl")
+    fi
+    
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        log_warning "Missing dependencies: ${missing[*]}"
+        return 1
+    fi
+    
+    return 0
+}
+
+install_dependencies() {
+    log_info "Installing missing dependencies..."
+    apt update -qq
+    
+    if ! command -v tor &> /dev/null; then
+        log_info "Installing tor..."
+        apt install -y tor
+    fi
+    
+    if ! command -v obfs4proxy &> /dev/null; then
+        log_info "Installing obfs4proxy..."
+        apt install -y obfs4proxy
+    fi
+    
+    if ! command -v snowflake-client &> /dev/null; then
+        log_info "Installing snowflake-client..."
+        apt install -y snowflake-client
+    fi
+    
+    if ! command -v curl &> /dev/null; then
+        log_info "Installing curl..."
+        apt install -y curl
+    fi
+    
+    log_success "Dependencies installed"
+}
+
+# ============================================
+# Backup Functions
+# ============================================
+create_backup_dir() {
+    mkdir -p "$BACKUP_DIR"
+}
+
+backup_iptables() {
+    log_info "Backing up iptables rules..."
+    iptables-save > "$IPTABLES_BACKUP" 2>/dev/null
+    ip6tables-save > "$IP6TABLES_BACKUP" 2>/dev/null
+    log_success "iptables rules backed up"
+}
+
+backup_resolv() {
+    log_info "Backing up DNS configuration..."
+    if [[ -f /etc/resolv.conf ]]; then
+        cp /etc/resolv.conf "$RESOLV_BACKUP"
+    fi
+    log_success "DNS configuration backed up"
+}
+
+backup_torrc() {
+    log_info "Backing up Tor configuration..."
+    if [[ -f "$TORRC_FILE" ]]; then
+        cp "$TORRC_FILE" "$TORRC_BACKUP"
+    fi
+    log_success "Tor configuration backed up"
+}
+
+backup_mac_addresses() {
+    log_info "Backing up MAC addresses..."
+    > "$MAC_BACKUP"
+    for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -v lo); do
+        mac=$(ip link show "$iface" 2>/dev/null | awk '/ether/ {print $2}')
+        if [[ -n "$mac" ]]; then
+            echo "$iface:$mac" >> "$MAC_BACKUP"
+        fi
+    done
+    log_success "MAC addresses backed up"
+}
+
+create_all_backups() {
+    create_backup_dir
+    backup_iptables
+    backup_resolv
+    backup_torrc
+    backup_mac_addresses
+}
+
+# ============================================
+# Restore Functions
+# ============================================
+restore_iptables() {
+    log_info "Restoring iptables rules..."
+    if [[ -s "$IPTABLES_BACKUP" ]]; then
+        iptables-restore < "$IPTABLES_BACKUP"
+    else
+        iptables -F
+        iptables -t nat -F
+        iptables -t mangle -F
+        iptables -P INPUT ACCEPT
+        iptables -P FORWARD ACCEPT
+        iptables -P OUTPUT ACCEPT
+    fi
+    
+    if [[ -s "$IP6TABLES_BACKUP" ]]; then
+        ip6tables-restore < "$IP6TABLES_BACKUP"
+    else
+        ip6tables -F
+        ip6tables -t nat -F
+        ip6tables -t mangle -F
+        ip6tables -P INPUT ACCEPT
+        ip6tables -P FORWARD ACCEPT
+        ip6tables -P OUTPUT ACCEPT
+    fi
+    log_success "iptables rules restored"
+}
+
+restore_resolv() {
+    log_info "Restoring DNS configuration..."
+    chattr -i /etc/resolv.conf 2>/dev/null
+    if [[ -f "$RESOLV_BACKUP" ]]; then
+        cp "$RESOLV_BACKUP" /etc/resolv.conf
+    fi
+    log_success "DNS configuration restored"
+}
+
+restore_torrc() {
+    log_info "Restoring Tor configuration..."
+    if [[ -f "$TORRC_BACKUP" ]]; then
+        cp "$TORRC_BACKUP" "$TORRC_FILE"
+    fi
+    log_success "Tor configuration restored"
+}
+
+restore_mac_addresses() {
+    log_info "Restoring MAC addresses..."
+    if [[ -f "$MAC_BACKUP" ]]; then
+        while IFS=: read -r iface mac; do
+            if [[ -n "$iface" ]] && [[ -n "$mac" ]]; then
+                ip link set "$iface" down 2>/dev/null
+                ip link set "$iface" address "$mac" 2>/dev/null
+                ip link set "$iface" up 2>/dev/null
+            fi
+        done < "$MAC_BACKUP"
+    fi
+    log_success "MAC addresses restored"
+}
+
+restore_all_backups() {
+    restore_iptables
+    restore_resolv
+    restore_torrc
+    restore_mac_addresses
+    
+    log_info "Cleaning up backup files..."
+    rm -rf "$BACKUP_DIR"
+    log_success "Backup files removed"
+}
+
+# ============================================
+# MAC Address Spoofing
+# ============================================
+generate_random_mac() {
+    printf '02:%02x:%02x:%02x:%02x:%02x\n' \
+        $((RANDOM % 256)) $((RANDOM % 256)) \
+        $((RANDOM % 256)) $((RANDOM % 256)) \
+        $((RANDOM % 256))
+}
+
+spoof_mac_addresses() {
+    log_info "Spoofing MAC addresses..."
+    for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -v lo); do
+        if ip link show "$iface" | grep -q "state UP"; then
+            new_mac=$(generate_random_mac)
+            ip link set "$iface" down 2>/dev/null
+            ip link set "$iface" address "$new_mac" 2>/dev/null
+            ip link set "$iface" up 2>/dev/null
+            log_info "  $iface -> $new_mac"
+        fi
+    done
+    log_success "MAC addresses spoofed"
+}
+
+# ============================================
+# IPv6 Management
+# ============================================
+disable_ipv6() {
+    log_info "Disabling IPv6..."
+    sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1
+    sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1
+    
+    ip6tables -F
+    ip6tables -t nat -F
+    ip6tables -t mangle -F
+    
+    ip6tables -P INPUT DROP
+    ip6tables -P FORWARD DROP
+    ip6tables -P OUTPUT DROP
+    
+    log_success "IPv6 disabled"
+}
+
+enable_ipv6() {
+    log_info "Enabling IPv6..."
+    sysctl -w net.ipv6.conf.all.disable_ipv6=0 > /dev/null 2>&1
+    sysctl -w net.ipv6.conf.default.disable_ipv6=0 > /dev/null 2>&1
+    log_success "IPv6 enabled"
+}
+
+# ============================================
+# Log Display Management
+# ============================================
+stop_log_display() {
+    if [[ -n "$LOG_TAIL_PID" ]]; then
+        pkill -P "$LOG_TAIL_PID" 2>/dev/null
+        kill "$LOG_TAIL_PID" 2>/dev/null
+        wait "$LOG_TAIL_PID" 2>/dev/null
+        LOG_TAIL_PID=""
+    fi
+    [[ "$VERBOSE" != "true" ]] && printf '\r\033[K'
+}
+
+# ============================================
+# Signal Handling
+# ============================================
+cleanup_on_interrupt() {
+    echo ""
+    log_warning "Interrupted! Rolling back changes..."
+    stop_log_display
+    stop_tor
+    restore_all_backups
+    enable_ipv6
+    rm -f "$STATUS_FILE"
+    trap - INT TERM
+    exit 130
+}
+
+# ============================================
+# DNS Configuration
+# ============================================
+configure_dns() {
+    log_info "Configuring DNS..."
+    chattr -i /etc/resolv.conf 2>/dev/null
+    rm -f /etc/resolv.conf
+    cat > /etc/resolv.conf << EOF
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+EOF
+    chattr +i /etc/resolv.conf 2>/dev/null
+    log_success "DNS configured"
+}
+
+# ============================================
+# iptables Configuration
+# ============================================
+configure_iptables() {
+    log_info "Configuring iptables for transparent proxy..."
+    
+    iptables -F
+    iptables -t nat -F
+    iptables -t mangle -F
+    
+    iptables -P INPUT DROP
+    iptables -P FORWARD DROP
+    iptables -P OUTPUT DROP
+    
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A OUTPUT -o lo -j ACCEPT
+    
+    iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    
+    if [[ -n "$TOR_UID" ]]; then
+        iptables -t nat -A OUTPUT -p udp --dport 53 -m owner --uid-owner $TOR_UID -j RETURN
+        iptables -t nat -A OUTPUT -p tcp --dport 53 -m owner --uid-owner $TOR_UID -j RETURN
+    fi
+    
+    iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports $TOR_DNS_PORT
+    iptables -t nat -A OUTPUT -p tcp --dport 53 -j REDIRECT --to-ports $TOR_TRANS_PORT
+    
+    iptables -t nat -A OUTPUT -d 127.0.0.1/32 -j RETURN
+    
+    for net in $NON_TOR; do
+        iptables -t nat -A OUTPUT -d $net -j RETURN
+    done
+    
+    if [[ -n "$TOR_UID" ]]; then
+        iptables -t nat -A OUTPUT -m owner --uid-owner $TOR_UID -j RETURN
+    fi
+    
+    iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports $TOR_TRANS_PORT
+    
+    iptables -A OUTPUT -d 127.0.0.1/32 -j ACCEPT
+    
+    for net in $NON_TOR; do
+        iptables -A OUTPUT -d $net -j ACCEPT
+    done
+    
+    if [[ -n "$TOR_UID" ]]; then
+        iptables -A OUTPUT -m owner --uid-owner $TOR_UID -j ACCEPT
+    fi
+    
+    iptables -A OUTPUT -p tcp --dport $TOR_TRANS_PORT -j ACCEPT
+    iptables -A OUTPUT -p tcp --dport $TOR_DNS_PORT -j ACCEPT
+    iptables -A OUTPUT -p udp --dport $TOR_DNS_PORT -j ACCEPT
+    
+    iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    
+    iptables -A OUTPUT -j DROP
+    
+    log_success "iptables configured for transparent Tor proxy"
+}
+
+# ============================================
+# Tor Configuration
+# ============================================
+get_bridge_from_config() {
+    local bridge_type="$1"
+    
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        log_error "Configuration file not found: $CONFIG_FILE"
+        return 1
+    fi
+    
+    local bridge_lines=""
+    
+    case "$bridge_type" in
+        obfs4)
+            bridge_lines=$(grep -i "^obfs4 " "$CONFIG_FILE")
+            ;;
+        snowflake)
+            bridge_lines=$(grep -i "^snowflake " "$CONFIG_FILE")
+            ;;
+        meek|meek_lite)
+            bridge_lines=$(grep -i "^meek_lite " "$CONFIG_FILE")
+            ;;
+    esac
+    
+    if [[ -z "$bridge_lines" ]]; then
+        log_error "No $bridge_type bridge found in $CONFIG_FILE"
+        return 1
+    fi
+    
+    echo "$bridge_lines"
+    return 0
+}
+
+configure_torrc_direct() {
+    log_info "Configuring Tor for direct connection..."
+    
+    cat > "$TORRC_FILE" << EOF
+# TorGate Tor Configuration - Direct Connection
+# Generated by TorGate
+
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+
+TransPort $TOR_TRANS_PORT
+DNSPort $TOR_DNS_PORT
+
+SocksPort $TOR_SOCKS_PORT
+
+RunAsDaemon 0
+Log notice stdout
+
+ClientOnly 1
+ExcludeSingleHopRelays 1
+EnforceDistinctSubnets 1
+EOF
+
+    log_success "Tor configured for direct connection"
+}
+
+configure_torrc_obfs4() {
+    log_info "Configuring Tor with obfs4 bridge(s)..."
+    
+    local bridge_lines
+    bridge_lines=$(get_bridge_from_config "obfs4")
+    if [[ $? -ne 0 ]]; then
+        return 1
+    fi
+    
+    local obfs4proxy_path
+    obfs4proxy_path=$(which obfs4proxy)
+    
+    cat > "$TORRC_FILE" << EOF
+# TorGate Tor Configuration - obfs4 Bridge
+# Generated by TorGate
+
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+
+TransPort $TOR_TRANS_PORT
+DNSPort $TOR_DNS_PORT
+
+SocksPort $TOR_SOCKS_PORT
+
+RunAsDaemon 0
+Log notice stdout
+
+ClientOnly 1
+ExcludeSingleHopRelays 1
+EnforceDistinctSubnets 1
+
+UseBridges 1
+ClientTransportPlugin obfs4 exec $obfs4proxy_path
+EOF
+
+    while IFS= read -r bridge_line; do
+        echo "Bridge $bridge_line" >> "$TORRC_FILE"
+    done <<< "$bridge_lines"
+
+    log_success "Tor configured with obfs4 bridge(s)"
+}
+
+configure_torrc_snowflake() {
+    log_info "Configuring Tor with snowflake bridge(s)..."
+    
+    local bridge_lines
+    bridge_lines=$(get_bridge_from_config "snowflake")
+    if [[ $? -ne 0 ]]; then
+        return 1
+    fi
+    
+    local snowflake_path
+    snowflake_path=$(which snowflake-client)
+    
+    cat > "$TORRC_FILE" << EOF
+# TorGate Tor Configuration - Snowflake Bridge
+# Generated by TorGate
+
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+
+TransPort $TOR_TRANS_PORT
+DNSPort $TOR_DNS_PORT
+
+SocksPort $TOR_SOCKS_PORT
+
+RunAsDaemon 0
+Log notice stdout
+
+ClientOnly 1
+ExcludeSingleHopRelays 1
+EnforceDistinctSubnets 1
+
+UseBridges 1
+ClientTransportPlugin snowflake exec $snowflake_path
+EOF
+
+    while IFS= read -r bridge_line; do
+        echo "Bridge $bridge_line" >> "$TORRC_FILE"
+    done <<< "$bridge_lines"
+
+    log_success "Tor configured with snowflake bridge(s)"
+}
+
+configure_torrc_meek() {
+    log_info "Configuring Tor with meek_lite bridge(s)..."
+    
+    local bridge_lines
+    bridge_lines=$(get_bridge_from_config "meek_lite")
+    if [[ $? -ne 0 ]]; then
+        return 1
+    fi
+    
+    local obfs4proxy_path
+    obfs4proxy_path=$(which obfs4proxy)
+    
+    cat > "$TORRC_FILE" << EOF
+# TorGate Tor Configuration - meek_lite Bridge
+# Generated by TorGate
+
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+
+TransPort $TOR_TRANS_PORT
+DNSPort $TOR_DNS_PORT
+
+SocksPort $TOR_SOCKS_PORT
+
+RunAsDaemon 0
+Log notice stdout
+
+ClientOnly 1
+ExcludeSingleHopRelays 1
+EnforceDistinctSubnets 1
+
+UseBridges 1
+ClientTransportPlugin meek_lite exec $obfs4proxy_path
+EOF
+
+    while IFS= read -r bridge_line; do
+        echo "Bridge $bridge_line" >> "$TORRC_FILE"
+    done <<< "$bridge_lines"
+
+    log_success "Tor configured with meek_lite bridge(s)"
+}
+
+# ============================================
+# Tor Service Management
+# ============================================
+start_tor() {
+    log_info "Starting Tor service..."
+    
+    systemctl stop tor 2>/dev/null
+    killall tor 2>/dev/null
+    sleep 1
+    
+    mkdir -p /var/lib/tor
+    chown -R $TOR_USER:$TOR_USER /var/lib/tor
+    chmod 700 /var/lib/tor
+    
+    if [[ "$VERBOSE" == "true" ]]; then
+        sudo -u $TOR_USER tor -f "$TORRC_FILE" &
+    else
+        > "$TOR_LOG"
+        sudo -u $TOR_USER tor -f "$TORRC_FILE" >> "$TOR_LOG" 2>&1 &
+    fi
+    TOR_PID=$!
+    
+    log_info "Waiting for Tor to bootstrap..."
+    
+    if [[ "$VERBOSE" != "true" ]]; then
+        (
+            cols=$(tput cols 2>/dev/null || echo 80)
+            max_len=$((cols - 4))
+            tail -f "$TOR_LOG" 2>/dev/null | while IFS= read -r line; do
+                printf '\r\033[K    %.*s' "$max_len" "$line"
+            done
+        ) &
+        LOG_TAIL_PID=$!
+    fi
+    
+    local timeout=120
+    local elapsed=0
+    local bootstrapped=false
+    local check_result=""
+    
+    while [[ $elapsed -lt $timeout ]]; do
+        if ! kill -0 $TOR_PID 2>/dev/null; then
+            stop_log_display
+            log_error "Tor process died unexpectedly"
+            return 1
+        fi
+        
+        check_result=$(curl -s --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT --max-time 10 https://check.torproject.org/api/ip 2>/dev/null)
+        
+        if echo "$check_result" | grep -q '"IsTor":true'; then
+            bootstrapped=true
+            break
+        fi
+        
+        sleep 5 
+        elapsed=$((elapsed + 5))
+    done
+    
+    stop_log_display
+    echo ""
+    
+    if [[ "$bootstrapped" == "true" ]]; then
+        local tor_ip
+        tor_ip=$(echo "$check_result" | grep -o '"IP":"[^"]*"' | cut -d'"' -f4)
+        log_success "Tor successfully connected"
+        log_success "Tor exit IP: $tor_ip"
+        echo $TOR_PID > "$TORGATE_DIR/tor.pid"
+        return 0
+    else
+        log_error "Tor failed to bootstrap within ${timeout}s"
+        kill $TOR_PID 2>/dev/null
+        return 1
+    fi
+}
+
+stop_tor() {
+    log_info "Stopping Tor service..."
+    
+    if [[ -f "$TORGATE_DIR/tor.pid" ]]; then
+        kill $(cat "$TORGATE_DIR/tor.pid") 2>/dev/null
+        rm -f "$TORGATE_DIR/tor.pid"
+    fi
+    
+    killall tor 2>/dev/null
+    rm -f "$TOR_LOG"
+    
+    log_success "Tor service stopped"
+}
+
+# ============================================
+# Bridge Validation
+# ============================================
+validate_bridge_config() {
+    local bridge_type="$1"
+    
+    if [[ -z "$bridge_type" ]]; then
+        return 0
+    fi
+    
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        log_error "Configuration file not found: $CONFIG_FILE"
+        return 1
+    fi
+    
+    local bridge_lines=""
+    local bridge_display_name=""
+    
+    case "$bridge_type" in
+        obfs4)
+            bridge_lines=$(grep -i "^obfs4 " "$CONFIG_FILE")
+            bridge_display_name="obfs4"
+            ;;
+        snowflake)
+            bridge_lines=$(grep -i "^snowflake " "$CONFIG_FILE")
+            bridge_display_name="snowflake"
+            ;;
+        meek)
+            bridge_lines=$(grep -i "^meek_lite " "$CONFIG_FILE")
+            bridge_display_name="meek_lite"
+            ;;
+        *)
+            log_error "Unknown bridge type: $bridge_type"
+            return 1
+            ;;
+    esac
+    
+    if [[ -z "$bridge_lines" ]]; then
+        log_error "No $bridge_display_name bridge found in $CONFIG_FILE"
+        log_info "Please add a $bridge_display_name bridge to $CONFIG_FILE"
+        log_info "Get bridges from: https://bridges.torproject.org"
+        echo ""
+        log_info "Example format for $bridge_display_name:"
+        case "$bridge_type" in
+            obfs4)
+                echo "    obfs4 IP:PORT FINGERPRINT cert=CERT iat-mode=0"
+                ;;
+            snowflake)
+                echo "    snowflake IP:PORT FINGERPRINT fingerprint=FP url=URL fronts=FRONTS ice=STUN utls-imitate=TYPE"
+                ;;
+            meek)
+                echo "    meek_lite IP:PORT url=URL front=FRONT utls=TYPE"
+                ;;
+        esac
+        return 1
+    fi
+    
+    local bridge_count=$(echo "$bridge_lines" | wc -l)
+    log_success "Found $bridge_count $bridge_display_name bridge(s) in configuration"
+    
+    return 0
+}
+
+# ============================================
+# Main Commands
+# ============================================
+cmd_start() {
+    local bridge_type="$1"
+    
+    show_banner
+    
+    check_root
+    check_debian
+    
+    if is_running; then
+        log_warning "TorGate is already running"
+        log_info "Run 'sudo torgate stop' first"
+        exit 1
+    fi
+    
+    if ! check_dependencies; then
+        log_info "Attempting to install missing dependencies..."
+        install_dependencies
+        if ! check_dependencies; then
+            log_error "Failed to install dependencies"
+            exit 1
+        fi
+    fi
+    
+    if [[ -z "$TOR_UID" ]]; then
+        log_error "Tor user not found. Please ensure Tor is properly installed."
+        exit 1
+    fi
+    
+    log_info "Starting TorGate..."
+    echo ""
+
+    if [[ -n "$bridge_type" ]]; then
+        log_info "Validating bridge configuration..."
+        if ! validate_bridge_config "$bridge_type"; then
+            exit 1
+        fi
+        echo ""
+    fi
+    
+    create_all_backups
+    echo ""
+    
+    trap cleanup_on_interrupt INT TERM
+    
+    case "$bridge_type" in
+        "")
+            configure_torrc_direct
+            ;;
+        obfs4)
+            configure_torrc_obfs4 || exit 1
+            ;;
+        snowflake)
+            configure_torrc_snowflake || exit 1
+            ;;
+        meek)
+            configure_torrc_meek || exit 1
+            ;;
+        *)
+            log_error "Unknown bridge type: $bridge_type"
+            exit 1
+            ;;
+    esac
+    echo ""
+    
+    spoof_mac_addresses
+    echo ""
+    
+    disable_ipv6
+    echo ""
+    
+    configure_iptables
+    echo ""
+    
+    configure_dns
+    echo ""
+    
+    if ! start_tor; then
+        trap - INT TERM
+        log_error "Failed to start Tor. Rolling back changes..."
+        restore_all_backups
+        enable_ipv6
+        exit 1
+    fi
+    echo ""
+    
+    trap - INT TERM
+    
+    echo "running" > "$STATUS_FILE"
+    
+    log_success "============================================"
+    log_success "TorGate is now active"
+    log_success "All traffic is being routed through Tor"
+    log_success "============================================"
+    echo ""
+    log_info "To stop TorGate, run: sudo torgate stop"
+}
+
+cmd_stop() {
+    show_banner
+    
+    check_root
+    
+    if ! is_running; then
+        log_warning "TorGate is not running"
+        exit 0
+    fi
+    
+    log_info "Stopping TorGate..."
+    echo ""
+    
+    stop_tor
+    echo ""
+    
+    restore_all_backups
+    echo ""
+    
+    enable_ipv6
+    echo ""
+    
+    rm -f "$STATUS_FILE"
+    
+    log_success "============================================"
+    log_success "TorGate stopped"
+    log_success "Normal internet connection restored"
+    log_success "============================================"
+}
+
+cmd_status() {
+    show_banner
+    
+    if is_running; then
+        log_success "TorGate Status: ACTIVE"
+        echo ""
+        
+        local check_result
+        check_result=$(curl -s --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT --max-time 10 https://check.torproject.org/api/ip 2>/dev/null)
+        
+        if echo "$check_result" | grep -q '"IsTor":true'; then
+            local tor_ip
+            tor_ip=$(echo "$check_result" | grep -o '"IP":"[^"]*"' | cut -d'"' -f4)
+            log_success "Tor Connection: OK"
+            log_success "Tor Exit IP: $tor_ip"
+        else
+            log_error "Tor Connection: FAILED"
+            log_warning "Traffic may be leaking!"
+        fi
+    else
+        log_info "TorGate Status: INACTIVE"
+    fi
+}
+
+cmd_version() {
+    show_banner
+    echo "    TorGate V$VERSION"
+    echo ""
+}
+
+cmd_help() {
+    show_banner
+    
+    if [[ -f "/etc/torgate/help.txt" ]]; then
+        cat "/etc/torgate/help.txt"
+    else
+        cat << 'EOF'
+USAGE:
+    torgate <command> [options]
+
+COMMANDS:
+    start           Start TorGate (direct mode)
+    stop            Stop TorGate and restore normal connection
+    status          Show TorGate status
+    version         Show version information
+    help            Show instructions
+    uninstall       Remove TorGate from system
+
+OPTIONS (used with start):
+    -o, --obfs4     Start TorGate using obfs4 bridge
+    -s, --snowflake Start TorGate using snowflake bridge
+    -m, --meek      Start TorGate using meek_lite bridge
+    -v, --verbose   Show full Tor log output
+
+EXAMPLES:
+    torgate start
+    torgate start --obfs4
+    torgate start -s
+    torgate start -v
+    torgate stop
+
+CONFIGURATION:
+    Edit /etc/torgate/torgate.conf to add your bridge lines.
+    
+    Example bridge formats:
+    
+    obfs4:
+    obfs4 IP:PORT FINGERPRINT cert=CERT iat-mode=0
+    
+    snowflake:
+    snowflake IP:PORT FINGERPRINT fingerprint=FP url=URL fronts=FRONTS ice=STUN utls-imitate=TYPE
+    
+    meek_lite:
+    meek_lite IP:PORT url=URL front=FRONT utls=TYPE
+
+DEPENDENCIES:
+    - tor: sudo apt install tor
+    - obfs4proxy: sudo apt install obfs4proxy
+    - snowflake-client: sudo apt install snowflake-client
+
+For more information, see: https://bridges.torproject.org
+EOF
+    fi
+    echo ""
+}
+
+cmd_uninstall() {
+    show_banner
+    
+    check_root
+    
+    log_info "Uninstalling TorGate..."
+    
+    if is_running; then
+        log_info "Stopping TorGate first..."
+        cmd_stop
+    fi
+    
+    log_info "Removing TorGate files..."
+    rm -f /usr/local/bin/torgate
+    rm -rf "$TORGATE_DIR"
+    
+    log_success "TorGate has been uninstalled"
+    log_info "Note: Tor, obfs4proxy, and snowflake-client were not removed"
+}
+
+# ============================================
+# Main Entry Point
+# ============================================
+main() {
+    case "$1" in
+        start)
+            shift
+            bridge_type=""
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    -o|--obfs4)
+                        bridge_type="obfs4"
+                        ;;
+                    -s|--snowflake)
+                        bridge_type="snowflake"
+                        ;;
+                    -m|--meek)
+                        bridge_type="meek"
+                        ;;
+                    -v|--verbose)
+                        VERBOSE=true
+                        ;;
+                    *)
+                        log_error "Unknown option: $1"
+                        exit 1
+                        ;;
+                esac
+                shift
+            done
+            cmd_start "$bridge_type"
+            ;;
+        stop)
+            cmd_stop
+            ;;
+        status)
+            cmd_status
+            ;;
+        version)
+            cmd_version
+            ;;
+        help|--help|-h)
+            cmd_help
+            ;;
+        uninstall)
+            cmd_uninstall
+            ;;
+        *)
+            show_banner
+            if [[ -n "$1" ]]; then
+                log_error "Unknown command: $1"
+            fi
+            echo "USAGE:"
+            echo "    torgate <command> [options]"
+            echo ""
+            echo "COMMANDS:"
+            echo "    start           Start TorGate (direct mode)"
+            echo "    stop            Stop TorGate and restore normal connection"
+            echo "    status          Show TorGate status"
+            echo "    version         Show version information"
+            echo "    help            Show instructions"
+            echo "    uninstall       Remove TorGate from system"
+            echo ""
+            echo "OPTIONS (used with start):"
+            echo "    -o, --obfs4     Start TorGate using obfs4 bridge"
+            echo "    -s, --snowflake Start TorGate using snowflake bridge"
+            echo "    -m, --meek      Start TorGate using meek_lite bridge"
+            echo "    -v, --verbose   Show full Tor log output"
+            echo ""
+            echo "EXAMPLES:"
+            echo "    torgate start"
+            echo "    torgate start --obfs4"
+            echo "    torgate start -s"
+            echo "    torgate start -v"
+            echo "    torgate stop"
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
+

@@ -1,0 +1,165 @@
+DESCRIPTION
+-----------
+TorGate forces all system traffic through the Tor network on Debian-based
+Linux systems. It sets up a transparent proxy that prevents IP, DNS, and
+identity leaks by ensuring only Tor can access the internet directly.
+
+USAGE
+-----
+    sudo torgate <command> [options]
+
+COMMANDS
+--------
+    start           Start TorGate (direct connection by default)
+    stop            Stop TorGate and restore normal connection
+    status          Show TorGate status and Tor exit IP
+    version         Show version information
+    help            Show this help
+    uninstall       Remove TorGate from system
+
+OPTIONS (used with start)
+-------------------------
+    -o, --obfs4     Use obfs4 bridge
+    -s, --snowflake Use snowflake bridge
+    -m, --meek      Use meek_lite bridge
+    -v, --verbose   Show full Tor log output
+
+    Options can be combined:
+        sudo torgate start -o -v    # obfs4 bridge with verbose logs
+
+EXAMPLES
+--------
+    sudo torgate start              # Direct connection
+    sudo torgate start -o           # obfs4 bridge
+    sudo torgate start -s           # Snowflake bridge
+    sudo torgate start -m           # meek_lite bridge
+    sudo torgate start -o -v        # obfs4 bridge, verbose output
+    sudo torgate stop               # Stop and restore
+    sudo torgate status             # Check status
+
+FEATURES
+--------
+    - Routes ALL system traffic through Tor (transparent proxy)
+    - Kill switch: all traffic blocked if Tor goes down (no leaks)
+    - DNS requests routed through Tor
+    - MAC address spoofing on all active interfaces
+    - IPv6 completely disabled to prevent leaks
+    - Automatic backup and restore of all system settings
+    - Safe Ctrl+C: interrupting during startup rolls back all changes
+    - Supports multiple bridges per type for failover
+
+BRIDGE TYPES
+------------
+    Direct (default):
+        Connects directly to Tor. Use when Tor is not blocked.
+        sudo torgate start
+
+    obfs4:
+        Obfuscates Tor traffic. Effective against DPI. Fast and reliable.
+        Best first choice when Tor is blocked.
+        Requires: obfs4proxy
+        sudo torgate start -o
+
+    Snowflake:
+        Routes through volunteer WebRTC browsers. Looks like video chat.
+        Highly effective against censorship.
+        Requires: snowflake-client
+        sudo torgate start -s
+
+    meek_lite:
+        Domain fronting through CDNs. Hardest to block but slowest.
+        Use as last resort when other bridges fail.
+        Requires: obfs4proxy
+        sudo torgate start -m
+
+CONFIGURATION
+-------------
+    Bridge config: /etc/torgate/torgate.conf
+
+    Before using bridge options (-o, -s, -m), add your bridge lines to the
+    config file. You can add multiple bridges of the same type for failover.
+
+    IMPORTANT: Do NOT include the "Bridge " prefix from torproject.org.
+        Wrong:   Bridge obfs4 1.2.3.4:443 ...
+        Correct: obfs4 1.2.3.4:443 ...
+
+    Get bridges:
+        https://bridges.torproject.org
+        https://t.me/GetBridgesBot
+        Email bridges@torproject.org with: get transport obfs4
+
+HOW IT WORKS
+------------
+    Starting (sudo torgate start):
+
+    1. Backs up iptables, ip6tables, resolv.conf, torrc, MAC addresses
+    2. Configures Tor (direct or with specified bridge)
+    3. Spoofs MAC addresses on all active interfaces
+    4. Disables IPv6 system-wide (sysctl + ip6tables DROP)
+    5. Configures iptables transparent proxy:
+       - Default policy DROP on all chains (kill switch)
+       - Only Tor process (by UID) can access internet directly
+       - Redirects all TCP to Tor TransPort (9040)
+       - Redirects all DNS to Tor DNSPort (5353)
+    6. Locks DNS (immutable resolv.conf)
+    7. Starts Tor and verifies connection via check.torproject.org
+
+    Stopping (sudo torgate stop):
+
+    1. Stops Tor process
+    2. Restores all backups (iptables, DNS, torrc, MAC addresses)
+    3. Re-enables IPv6
+
+SECURITY NOTES
+--------------
+    - TorGate provides strong anonymity but is not foolproof
+    - Verify connection: sudo torgate status
+    - Avoid logging into personal accounts that could identify you
+    - Browser fingerprinting can still identify you
+    - Some protocols leak identity (torrents, some chat apps)
+    - Time-based correlation attacks are still possible
+
+TROUBLESHOOTING
+---------------
+    Tor fails to connect:
+        - Try a bridge: sudo torgate start -o
+        - Use verbose mode: sudo torgate start -v
+        - Try different bridge types (-o, -s, -m)
+        - Ctrl+C during startup safely rolls back all changes
+
+    Bridge not found error:
+        - Edit /etc/torgate/torgate.conf and add bridge lines
+        - Lines must start with the type name (obfs4, snowflake, meek_lite)
+        - Remove the "Bridge " prefix if copied from torproject.org
+
+    No internet after stopping:
+        - Run sudo torgate stop again
+        - If still broken: sudo iptables -F && sudo iptables -P OUTPUT ACCEPT
+        - Last resort: reboot
+
+    Slow connection:
+        - Tor is naturally slower than direct connections
+        - Direct and obfs4 are fastest, meek_lite is slowest
+        - Try different bridge types
+
+FILES
+-----
+    /usr/local/bin/torgate           Main executable
+    /etc/torgate/                    Configuration directory
+    /etc/torgate/torgate.conf        Bridge configuration
+    /etc/torgate/help.txt            This help file
+    /etc/torgate/torgate.status      Running status (when active)
+    /etc/torgate/tor.pid             Tor process ID (when active)
+    /etc/torgate/tor.log             Tor log output (when active)
+    /etc/torgate/backup/             Backup directory (when active)
+
+LINKS
+-----
+    Tor Project:     https://www.torproject.org
+    Get Bridges:     https://bridges.torproject.org
+    Tor Check:       https://check.torproject.org
+    Telegram Bot:    https://t.me/GetBridgesBot
+
+LICENSE
+-------
+    TorGate is free software released under the GPL v3 License.
