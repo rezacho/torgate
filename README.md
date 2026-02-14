@@ -24,8 +24,8 @@ TorGate is a transparent proxy tool for Debian-based Linux systems that routes e
 ## Installation
 
 ```bash
-git clone https://github.com/user/torgate-debian.git
-cd torgate-debian
+git clone https://github.com/rezacho/torgate.git
+cd torgate
 sudo ./install.sh
 ```
 
