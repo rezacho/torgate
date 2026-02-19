@@ -2,7 +2,6 @@
 
 # TorGate - Anonymous Traffic Gateway
 # Force route all system traffic through Tor network
-# Debian-based systems only (Ubuntu, Kali, etc.)
 
 VERSION="1.0.0"
 TORGATE_DIR="/etc/torgate"
@@ -18,7 +17,7 @@ STATUS_FILE="$TORGATE_DIR/torgate.status"
 TOR_LOG="$TORGATE_DIR/tor.log"
 
 TOR_UID=$(id -u debian-tor 2>/dev/null || id -u tor 2>/dev/null || echo "")
-TOR_USER=$(id -nu debian-tor 2>/dev/null || id -nu tor 2>/dev/null || echo "debian-tor")
+TOR_USER=$(id -nu debian-tor 2>/dev/null || id -nu tor 2>/dev/null || echo "tor")
 TOR_DNS_PORT="5353"
 TOR_TRANS_PORT="9040"
 TOR_SOCKS_PORT="9050"
@@ -82,13 +81,6 @@ check_root() {
     fi
 }
 
-check_debian() {
-    if ! command -v apt &> /dev/null; then
-        log_error "This tool only supports Debian-based systems"
-        exit 1
-    fi
-}
-
 is_running() {
     if [[ -f "$STATUS_FILE" ]] && grep -q "running" "$STATUS_FILE" 2>/dev/null; then
         return 0
@@ -101,56 +93,29 @@ is_running() {
 # ============================================
 check_dependencies() {
     local missing=()
-    
+
     if ! command -v tor &> /dev/null; then
         missing+=("tor")
     fi
-    
+
     if ! command -v obfs4proxy &> /dev/null; then
         missing+=("obfs4proxy")
     fi
-    
+
     if ! command -v snowflake-client &> /dev/null; then
         missing+=("snowflake-client")
     fi
-    
+
     if ! command -v curl &> /dev/null; then
         missing+=("curl")
     fi
-    
+
     if [[ ${#missing[@]} -gt 0 ]]; then
         log_warning "Missing dependencies: ${missing[*]}"
         return 1
     fi
-    
-    return 0
-}
 
-install_dependencies() {
-    log_info "Installing missing dependencies..."
-    apt update -qq
-    
-    if ! command -v tor &> /dev/null; then
-        log_info "Installing tor..."
-        apt install -y tor
-    fi
-    
-    if ! command -v obfs4proxy &> /dev/null; then
-        log_info "Installing obfs4proxy..."
-        apt install -y obfs4proxy
-    fi
-    
-    if ! command -v snowflake-client &> /dev/null; then
-        log_info "Installing snowflake-client..."
-        apt install -y snowflake-client
-    fi
-    
-    if ! command -v curl &> /dev/null; then
-        log_info "Installing curl..."
-        apt install -y curl
-    fi
-    
-    log_success "Dependencies installed"
+    return 0
 }
 
 # ============================================
@@ -218,7 +183,7 @@ restore_iptables() {
         iptables -P FORWARD ACCEPT
         iptables -P OUTPUT ACCEPT
     fi
-    
+
     if [[ -s "$IP6TABLES_BACKUP" ]]; then
         ip6tables-restore < "$IP6TABLES_BACKUP"
     else
@@ -268,7 +233,7 @@ restore_all_backups() {
     restore_resolv
     restore_torrc
     restore_mac_addresses
-    
+
     log_info "Cleaning up backup files..."
     rm -rf "$BACKUP_DIR"
     log_success "Backup files removed"
@@ -305,15 +270,15 @@ disable_ipv6() {
     log_info "Disabling IPv6..."
     sysctl -w net.ipv6.conf.all.disable_ipv6=1 > /dev/null 2>&1
     sysctl -w net.ipv6.conf.default.disable_ipv6=1 > /dev/null 2>&1
-    
+
     ip6tables -F
     ip6tables -t nat -F
     ip6tables -t mangle -F
-    
+
     ip6tables -P INPUT DROP
     ip6tables -P FORWARD DROP
     ip6tables -P OUTPUT DROP
-    
+
     log_success "IPv6 disabled"
 }
 
@@ -372,58 +337,58 @@ EOF
 # ============================================
 configure_iptables() {
     log_info "Configuring iptables for transparent proxy..."
-    
+
     iptables -F
     iptables -t nat -F
     iptables -t mangle -F
-    
+
     iptables -P INPUT DROP
     iptables -P FORWARD DROP
     iptables -P OUTPUT DROP
-    
+
     iptables -A INPUT -i lo -j ACCEPT
     iptables -A OUTPUT -o lo -j ACCEPT
-    
+
     iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-    
+
     if [[ -n "$TOR_UID" ]]; then
         iptables -t nat -A OUTPUT -p udp --dport 53 -m owner --uid-owner $TOR_UID -j RETURN
         iptables -t nat -A OUTPUT -p tcp --dport 53 -m owner --uid-owner $TOR_UID -j RETURN
     fi
-    
+
     iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports $TOR_DNS_PORT
     iptables -t nat -A OUTPUT -p tcp --dport 53 -j REDIRECT --to-ports $TOR_TRANS_PORT
-    
+
     iptables -t nat -A OUTPUT -d 127.0.0.1/32 -j RETURN
-    
+
     for net in $NON_TOR; do
         iptables -t nat -A OUTPUT -d $net -j RETURN
     done
-    
+
     if [[ -n "$TOR_UID" ]]; then
         iptables -t nat -A OUTPUT -m owner --uid-owner $TOR_UID -j RETURN
     fi
-    
+
     iptables -t nat -A OUTPUT -p tcp --syn -j REDIRECT --to-ports $TOR_TRANS_PORT
-    
+
     iptables -A OUTPUT -d 127.0.0.1/32 -j ACCEPT
-    
+
     for net in $NON_TOR; do
         iptables -A OUTPUT -d $net -j ACCEPT
     done
-    
+
     if [[ -n "$TOR_UID" ]]; then
         iptables -A OUTPUT -m owner --uid-owner $TOR_UID -j ACCEPT
     fi
-    
+
     iptables -A OUTPUT -p tcp --dport $TOR_TRANS_PORT -j ACCEPT
     iptables -A OUTPUT -p tcp --dport $TOR_DNS_PORT -j ACCEPT
     iptables -A OUTPUT -p udp --dport $TOR_DNS_PORT -j ACCEPT
-    
+
     iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-    
+
     iptables -A OUTPUT -j DROP
-    
+
     log_success "iptables configured for transparent Tor proxy"
 }
 
@@ -432,14 +397,14 @@ configure_iptables() {
 # ============================================
 get_bridge_from_config() {
     local bridge_type="$1"
-    
+
     if [[ ! -f "$CONFIG_FILE" ]]; then
         log_error "Configuration file not found: $CONFIG_FILE"
         return 1
     fi
-    
+
     local bridge_lines=""
-    
+
     case "$bridge_type" in
         obfs4)
             bridge_lines=$(grep -i "^obfs4 " "$CONFIG_FILE")
@@ -451,19 +416,19 @@ get_bridge_from_config() {
             bridge_lines=$(grep -i "^meek_lite " "$CONFIG_FILE")
             ;;
     esac
-    
+
     if [[ -z "$bridge_lines" ]]; then
         log_error "No $bridge_type bridge found in $CONFIG_FILE"
         return 1
     fi
-    
+
     echo "$bridge_lines"
     return 0
 }
 
 configure_torrc_direct() {
     log_info "Configuring Tor for direct connection..."
-    
+
     cat > "$TORRC_FILE" << EOF
 # TorGate Tor Configuration - Direct Connection
 # Generated by TorGate
@@ -489,16 +454,16 @@ EOF
 
 configure_torrc_obfs4() {
     log_info "Configuring Tor with obfs4 bridge(s)..."
-    
+
     local bridge_lines
     bridge_lines=$(get_bridge_from_config "obfs4")
     if [[ $? -ne 0 ]]; then
         return 1
     fi
-    
+
     local obfs4proxy_path
     obfs4proxy_path=$(which obfs4proxy)
-    
+
     cat > "$TORRC_FILE" << EOF
 # TorGate Tor Configuration - obfs4 Bridge
 # Generated by TorGate
@@ -531,16 +496,16 @@ EOF
 
 configure_torrc_snowflake() {
     log_info "Configuring Tor with snowflake bridge(s)..."
-    
+
     local bridge_lines
     bridge_lines=$(get_bridge_from_config "snowflake")
     if [[ $? -ne 0 ]]; then
         return 1
     fi
-    
+
     local snowflake_path
     snowflake_path=$(which snowflake-client)
-    
+
     cat > "$TORRC_FILE" << EOF
 # TorGate Tor Configuration - Snowflake Bridge
 # Generated by TorGate
@@ -573,16 +538,16 @@ EOF
 
 configure_torrc_meek() {
     log_info "Configuring Tor with meek_lite bridge(s)..."
-    
+
     local bridge_lines
     bridge_lines=$(get_bridge_from_config "meek_lite")
     if [[ $? -ne 0 ]]; then
         return 1
     fi
-    
+
     local obfs4proxy_path
     obfs4proxy_path=$(which obfs4proxy)
-    
+
     cat > "$TORRC_FILE" << EOF
 # TorGate Tor Configuration - meek_lite Bridge
 # Generated by TorGate
@@ -618,15 +583,15 @@ EOF
 # ============================================
 start_tor() {
     log_info "Starting Tor service..."
-    
+
     systemctl stop tor 2>/dev/null
     killall tor 2>/dev/null
     sleep 1
-    
+
     mkdir -p /var/lib/tor
     chown -R $TOR_USER:$TOR_USER /var/lib/tor
     chmod 700 /var/lib/tor
-    
+
     if [[ "$VERBOSE" == "true" ]]; then
         sudo -u $TOR_USER tor -f "$TORRC_FILE" &
     else
@@ -634,9 +599,9 @@ start_tor() {
         sudo -u $TOR_USER tor -f "$TORRC_FILE" >> "$TOR_LOG" 2>&1 &
     fi
     TOR_PID=$!
-    
+
     log_info "Waiting for Tor to bootstrap..."
-    
+
     if [[ "$VERBOSE" != "true" ]]; then
         (
             cols=$(tput cols 2>/dev/null || echo 80)
@@ -647,33 +612,33 @@ start_tor() {
         ) &
         LOG_TAIL_PID=$!
     fi
-    
+
     local timeout=120
     local elapsed=0
     local bootstrapped=false
     local check_result=""
-    
+
     while [[ $elapsed -lt $timeout ]]; do
         if ! kill -0 $TOR_PID 2>/dev/null; then
             stop_log_display
             log_error "Tor process died unexpectedly"
             return 1
         fi
-        
+
         check_result=$(curl -s --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT --max-time 10 https://check.torproject.org/api/ip 2>/dev/null)
-        
+
         if echo "$check_result" | grep -q '"IsTor":true'; then
             bootstrapped=true
             break
         fi
-        
-        sleep 5 
+
+        sleep 5
         elapsed=$((elapsed + 5))
     done
-    
+
     stop_log_display
     echo ""
-    
+
     if [[ "$bootstrapped" == "true" ]]; then
         local tor_ip
         tor_ip=$(echo "$check_result" | grep -o '"IP":"[^"]*"' | cut -d'"' -f4)
@@ -690,15 +655,15 @@ start_tor() {
 
 stop_tor() {
     log_info "Stopping Tor service..."
-    
+
     if [[ -f "$TORGATE_DIR/tor.pid" ]]; then
         kill $(cat "$TORGATE_DIR/tor.pid") 2>/dev/null
         rm -f "$TORGATE_DIR/tor.pid"
     fi
-    
+
     killall tor 2>/dev/null
     rm -f "$TOR_LOG"
-    
+
     log_success "Tor service stopped"
 }
 
@@ -707,19 +672,19 @@ stop_tor() {
 # ============================================
 validate_bridge_config() {
     local bridge_type="$1"
-    
+
     if [[ -z "$bridge_type" ]]; then
         return 0
     fi
-    
+
     if [[ ! -f "$CONFIG_FILE" ]]; then
         log_error "Configuration file not found: $CONFIG_FILE"
         return 1
     fi
-    
+
     local bridge_lines=""
     local bridge_display_name=""
-    
+
     case "$bridge_type" in
         obfs4)
             bridge_lines=$(grep -i "^obfs4 " "$CONFIG_FILE")
@@ -738,7 +703,7 @@ validate_bridge_config() {
             return 1
             ;;
     esac
-    
+
     if [[ -z "$bridge_lines" ]]; then
         log_error "No $bridge_display_name bridge found in $CONFIG_FILE"
         log_info "Please add a $bridge_display_name bridge to $CONFIG_FILE"
@@ -758,10 +723,10 @@ validate_bridge_config() {
         esac
         return 1
     fi
-    
+
     local bridge_count=$(echo "$bridge_lines" | wc -l)
     log_success "Found $bridge_count $bridge_display_name bridge(s) in configuration"
-    
+
     return 0
 }
 
@@ -770,32 +735,26 @@ validate_bridge_config() {
 # ============================================
 cmd_start() {
     local bridge_type="$1"
-    
+
     show_banner
-    
+
     check_root
-    check_debian
-    
+
     if is_running; then
         log_warning "TorGate is already running"
         log_info "Run 'sudo torgate stop' first"
         exit 1
     fi
-    
+
     if ! check_dependencies; then
         log_info "Attempting to install missing dependencies..."
-        install_dependencies
-        if ! check_dependencies; then
-            log_error "Failed to install dependencies"
-            exit 1
-        fi
     fi
-    
+
     if [[ -z "$TOR_UID" ]]; then
         log_error "Tor user not found. Please ensure Tor is properly installed."
         exit 1
     fi
-    
+
     log_info "Starting TorGate..."
     echo ""
 
@@ -806,12 +765,12 @@ cmd_start() {
         fi
         echo ""
     fi
-    
+
     create_all_backups
     echo ""
-    
+
     trap cleanup_on_interrupt INT TERM
-    
+
     case "$bridge_type" in
         "")
             configure_torrc_direct
@@ -831,19 +790,19 @@ cmd_start() {
             ;;
     esac
     echo ""
-    
+
     spoof_mac_addresses
     echo ""
-    
+
     disable_ipv6
     echo ""
-    
+
     configure_iptables
     echo ""
-    
+
     configure_dns
     echo ""
-    
+
     if ! start_tor; then
         trap - INT TERM
         log_error "Failed to start Tor. Rolling back changes..."
@@ -852,11 +811,11 @@ cmd_start() {
         exit 1
     fi
     echo ""
-    
+
     trap - INT TERM
-    
+
     echo "running" > "$STATUS_FILE"
-    
+
     log_success "============================================"
     log_success "TorGate is now active"
     log_success "All traffic is being routed through Tor"
@@ -867,28 +826,28 @@ cmd_start() {
 
 cmd_stop() {
     show_banner
-    
+
     check_root
-    
+
     if ! is_running; then
         log_warning "TorGate is not running"
         exit 0
     fi
-    
+
     log_info "Stopping TorGate..."
     echo ""
-    
+
     stop_tor
     echo ""
-    
+
     restore_all_backups
     echo ""
-    
+
     enable_ipv6
     echo ""
-    
+
     rm -f "$STATUS_FILE"
-    
+
     log_success "============================================"
     log_success "TorGate stopped"
     log_success "Normal internet connection restored"
@@ -897,14 +856,14 @@ cmd_stop() {
 
 cmd_status() {
     show_banner
-    
+
     if is_running; then
         log_success "TorGate Status: ACTIVE"
         echo ""
-        
+
         local check_result
         check_result=$(curl -s --socks5-hostname 127.0.0.1:$TOR_SOCKS_PORT --max-time 10 https://check.torproject.org/api/ip 2>/dev/null)
-        
+
         if echo "$check_result" | grep -q '"IsTor":true'; then
             local tor_ip
             tor_ip=$(echo "$check_result" | grep -o '"IP":"[^"]*"' | cut -d'"' -f4)
@@ -927,7 +886,7 @@ cmd_version() {
 
 cmd_help() {
     show_banner
-    
+
     if [[ -f "/etc/torgate/help.txt" ]]; then
         cat "/etc/torgate/help.txt"
     else
@@ -958,22 +917,22 @@ EXAMPLES:
 
 CONFIGURATION:
     Edit /etc/torgate/torgate.conf to add your bridge lines.
-    
+
     Example bridge formats:
-    
+
     obfs4:
     obfs4 IP:PORT FINGERPRINT cert=CERT iat-mode=0
-    
+
     snowflake:
     snowflake IP:PORT FINGERPRINT fingerprint=FP url=URL fronts=FRONTS ice=STUN utls-imitate=TYPE
-    
+
     meek_lite:
     meek_lite IP:PORT url=URL front=FRONT utls=TYPE
 
 DEPENDENCIES:
-    - tor: sudo apt install tor
-    - obfs4proxy: sudo apt install obfs4proxy
-    - snowflake-client: sudo apt install snowflake-client
+    - tor
+    - obfs4proxy
+    - snowflake-client
 
 For more information, see: https://bridges.torproject.org
 EOF
@@ -983,20 +942,20 @@ EOF
 
 cmd_uninstall() {
     show_banner
-    
+
     check_root
-    
+
     log_info "Uninstalling TorGate..."
-    
+
     if is_running; then
         log_info "Stopping TorGate first..."
         cmd_stop
     fi
-    
+
     log_info "Removing TorGate files..."
     rm -f /usr/local/bin/torgate
     rm -rf "$TORGATE_DIR"
-    
+
     log_success "TorGate has been uninstalled"
     log_info "Note: Tor, obfs4proxy, and snowflake-client were not removed"
 }
@@ -1081,4 +1040,3 @@ main() {
 }
 
 main "$@"
-
