@@ -2,7 +2,7 @@
 
 **Force all system traffic through the Tor network.**
 
-TorGate is a transparent proxy tool for Debian-based Linux systems that routes every connection through Tor — not just your browser, but all traffic from every application on your system. If Tor goes down, all traffic is blocked. Nothing leaks.
+TorGate is a transparent proxy tool for modern Linux systems that routes every connection through Tor — not just your browser, but all traffic from every application on your system. If Tor goes down, all traffic is blocked. Nothing leaks.
 
 ## Features
 
@@ -16,10 +16,44 @@ TorGate is a transparent proxy tool for Debian-based Linux systems that routes e
 
 ## Requirements
 
-- Debian-based Linux (Ubuntu, Kali, Mint, etc.)
-- Root access
+### Supported Operating Systems
 
-> Support for Arch, Fedora, and other distributions is coming soon.
+TorGate supports the following Linux distributions:
+
+- **Debian-based systems**
+  - Ubuntu
+  - Debian
+  - Kali Linux
+  - Linux Mint
+  - Pop!_OS
+  - and other apt-based distributions
+
+- **Arch-based systems**
+  - Arch Linux
+  - Manjaro
+  - EndeavourOS
+  - Garuda Linux
+  - and other pacman-based distributions
+
+### System Requirements
+
+- Root access (`sudo`)
+- systemd
+- Internet connection for dependency installation
+
+### Arch Linux Notes
+
+On Arch-based systems:
+
+- `tor` and `curl` are installed from official repositories.
+- `obfs4proxy` and Snowflake client require an AUR helper (e.g. `yay`).
+
+If you do not have an AUR helper installed, install the required packages manually before running the installer:
+
+- `obfs4proxy`
+- `snowflake-pt-client` or `snowflake-pt-client-bin`
+
+> Support for Fedora, and other distributions is coming soon.
 
 ## Installation
 
@@ -29,7 +63,10 @@ cd torgate
 sudo ./install.sh
 ```
 
-The installer handles all dependencies automatically (`tor`, `obfs4proxy`, `snowflake-client`, `curl`).
+The installer automatically installs required dependencies.
+
+- On Debian-based systems: fully automatic.
+- On Arch-based systems: requires an AUR helper (e.g. `yay`) for bridge support packages.
 
 ## Quick Start
 
